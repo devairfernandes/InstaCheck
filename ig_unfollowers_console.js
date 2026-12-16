@@ -1,0 +1,270 @@
+/*
+ * InstaCheck v1.1.0 — Analisador Seguro de Seguidores do Instagram (Extensão & Console)
+ * Recursos:
+ *  - Lista quem você segue e não te segue de volta
+ *  - Detector de novos Unfollows (compara com a última checagem salva no navegador)
+ *  - Aba "Fãs" (quem te segue e você não segue de volta)
+ *  - Whitelist local ("Ignorar") para famosos, marcas e perfis de confiança
+ *  - Exportação CSV e pausas humanas anti-bloqueio
+ */
+(async () => {
+  if (!location.hostname.includes('instagram.com')) {
+    alert('Abra https://www.instagram.com logado antes de executar o InstaCheck.');
+    return;
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const randDelay = (min = 950, max = 1650) => Math.floor(Math.random() * (max - min + 1)) + min;
+
+  const getCookie = (name) => {
+    const m = document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]*)'));
+    return m ? decodeURIComponent(m[1]) : '';
+  };
+
+  const userId = getCookie('ds_user_id');
+  const csrf = getCookie('csrftoken');
+  if (!userId || !csrf) {
+    alert('Sessão não detectada. Verifique se você está logado no instagram.com.');
+    return;
+  }
+
+  const SNAP_KEY = `instacheck_snap_${userId}`;
+  const WL_KEY = `instacheck_wl_${userId}`;
+  const loadJson = (k, fallback) => {
+    try { return JSON.parse(localStorage.getItem(k) || 'null') ?? fallback; } catch { return fallback; }
+  };
+  const saveJson = (k, val) => {
+    try { localStorage.setItem(k, JSON.stringify(val)); } catch {}
+  };
+
+  let whitelist = new Set(loadJson(WL_KEY, []));
+  const prevSnap = loadJson(SNAP_KEY, null);
+
+  document.getElementById('instacheck-panel')?.remove();
+
+  const panel = document.createElement('div');
+  panel.id = 'instacheck-panel';
+  panel.style.cssText = [
+    'position:fixed', 'top:14px', 'right:14px', 'width:445px', 'max-width:95vw', 'max-height:90vh',
+    'background:#0b101b', 'color:#f1f5f9', 'border:1px solid rgba(56,189,248,0.35)',
+    'border-radius:14px', 'box-shadow:0 24px 64px rgba(0,0,0,0.78)', 'z-index:999999',
+    'font-family:system-ui,-apple-system,Segoe UI,sans-serif', 'display:flex', 'flex-direction:column', 'overflow:hidden'
+  ].join(';');
+
+  panel.innerHTML = `
+    <div style="padding:13px 16px;border-bottom:1px solid rgba(255,255,255,0.08);display:flex;justify-content:space-between;align-items:center;background:#101829;">
+      <div>
+        <div style="font-weight:800;font-size:14px;color:#38bdf8;display:flex;align-items:center;gap:6px;">
+          <span>InstaCheck</span>
+          <span style="font-size:10px;background:rgba(56,189,248,0.16);padding:2px 6px;border-radius:99px;">v1.1</span>
+        </div>
+        <div id="ic-status" style="font-size:11.5px;color:#94a3b8;margin-top:2px;">Iniciando coleta segura...</div>
+      </div>
+      <button id="ic-close" style="background:rgba(255,255,255,0.08);border:none;color:#cbd5e1;width:28px;height:28px;border-radius:8px;cursor:pointer;font-weight:700;">✕</button>
+    </div>
+    <div id="ic-controls" style="padding:10px 14px;border-bottom:1px solid rgba(255,255,255,0.07);display:none;flex-direction:column;gap:8px;background:#0d1422;">
+      <div id="ic-stats" style="display:flex;gap:6px;font-size:11px;flex-wrap:wrap;"></div>
+      <div id="ic-tabs" style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px;background:#05080f;padding:3px;border-radius:9px;border:1px solid rgba(255,255,255,0.07);">
+        <button data-tab="notback" class="ic-tab" style="padding:6px 4px;border:none;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer;background:rgba(56,189,248,0.18);color:#38bdf8;">Não seguem</button>
+        <button data-tab="unfollowed" class="ic-tab" style="padding:6px 4px;border:none;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#94a3b8;">Novos Unfollows</button>
+        <button data-tab="fans" class="ic-tab" style="padding:6px 4px;border:none;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#94a3b8;">Fãs</button>
+        <button data-tab="ignored" class="ic-tab" style="padding:6px 4px;border:none;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer;background:transparent;color:#94a3b8;">Ignorados</button>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <input id="ic-search" type="text" placeholder="Filtrar @usuario ou nome..." style="flex:1;background:#05080f;border:1px solid rgba(255,255,255,0.12);color:#fff;padding:7px 10px;border-radius:8px;font-size:12px;outline:none;">
+        <button id="ic-csv" style="background:#38bdf8;color:#041019;border:none;padding:7px 11px;border-radius:8px;font-size:11.5px;font-weight:700;cursor:pointer;">CSV</button>
+      </div>
+    </div>
+    <div id="ic-list" style="overflow-y:auto;padding:10px 14px;display:flex;flex-direction:column;gap:7px;flex:1;">
+      <div style="font-size:12px;color:#94a3b8;padding:14px 0;">Aguarde, consultando com pausas de segurança para proteger sua conta...</div>
+    </div>
+  `;
+  document.body.appendChild(panel);
+
+  let aborted = false;
+  document.getElementById('ic-close').onclick = () => {
+    aborted = true;
+    panel.remove();
+  };
+
+  const statusEl = document.getElementById('ic-status');
+  const listEl = document.getElementById('ic-list');
+
+  async function fetchList(kind) {
+    const users = [];
+    let maxId = '';
+    let page = 0;
+
+    while (!aborted) {
+      page += 1;
+      const url = `/api/v1/friendships/${userId}/${kind}/?count=50${maxId ? '&max_id=' + encodeURIComponent(maxId) : ''}`;
+      const res = await fetch(url, {
+        headers: {
+          'x-ig-app-id': '936619743392459',
+          'x-csrftoken': csrf,
+          'x-requested-with': 'XMLHttpRequest',
+        },
+        credentials: 'include',
+      });
+
+      if (res.status === 429) {
+        statusEl.textContent = 'Limite temporário do Instagram. Pausando 20s por segurança...';
+        await sleep(20000);
+        continue;
+      }
+      if (!res.ok) {
+        throw new Error(`Erro HTTP ${res.status} ao buscar ${kind}`);
+      }
+
+      const data = await res.json();
+      const batch = data.users || [];
+      for (const u of batch) {
+        users.push({
+          pk: String(u.pk || u.id || ''),
+          username: u.username || '',
+          full_name: u.full_name || '',
+          is_verified: Boolean(u.is_verified),
+        });
+      }
+
+      const label = kind === 'followers' ? 'seguidores' : 'seguindo';
+      statusEl.textContent = `Lendo ${label}: ${users.length} encontrados (pág. ${page})...`;
+
+      if (!data.next_max_id || batch.length === 0) break;
+      maxId = String(data.next_max_id);
+      await sleep(randDelay());
+    }
+    return users;
+  }
+
+  try {
+    const followers = await fetchList('followers');
+    if (aborted) return;
+    await sleep(1350);
+    const following = await fetchList('following');
+    if (aborted) return;
+
+    const followerMap = new Map(followers.map((u) => [u.username.toLowerCase(), u]));
+    const followingMap = new Map(following.map((u) => [u.username.toLowerCase(), u]));
+
+    const notFollowingBackAll = following.filter((u) => !followerMap.has(u.username.toLowerCase()));
+    const fans = followers.filter((u) => !followingMap.has(u.username.toLowerCase()));
+
+    // Detecta quem parou de seguir desde o último snapshot salvo
+    let recentUnfollowers = [];
+    if (prevSnap && Array.isArray(prevSnap.followers)) {
+      recentUnfollowers = prevSnap.followers
+        .filter((oldU) => !followerMap.has(oldU.username.toLowerCase()))
+        .map((oldU) => ({ ...oldU, still_following: followingMap.has(oldU.username.toLowerCase()) }));
+    }
+
+    // Salva snapshot atual para a próxima comparação
+    saveJson(SNAP_KEY, {
+      ts: Date.now(),
+      followers: followers.map((u) => ({ username: u.username, full_name: u.full_name, is_verified: u.is_verified })),
+    });
+
+    let activeTab = 'notback';
+    const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+    const getTabItems = () => {
+      if (activeTab === 'notback') return notFollowingBackAll.filter((u) => !whitelist.has(u.username.toLowerCase()));
+      if (activeTab === 'unfollowed') return recentUnfollowers;
+      if (activeTab === 'fans') return fans;
+      return notFollowingBackAll.filter((u) => whitelist.has(u.username.toLowerCase()));
+    };
+
+    const updateStats = () => {
+      const nbCount = notFollowingBackAll.filter((u) => !whitelist.has(u.username.toLowerCase())).length;
+      const prevTxt = prevSnap
+        ? ` • Última checagem: ${new Date(prevSnap.ts).toLocaleDateString('pt-BR')}`
+        : ' • 1ª checagem salva';
+      statusEl.textContent = `Concluído! ${nbCount} não seguem de volta${prevTxt}`;
+      document.getElementById('ic-stats').innerHTML = `
+        <span style="background:rgba(16,185,129,0.14);color:#6ee7b7;padding:3px 8px;border-radius:99px;">Seguidores: <b>${followers.length}</b></span>
+        <span style="background:rgba(56,189,248,0.14);color:#7dd3fc;padding:3px 8px;border-radius:99px;">Seguindo: <b>${following.length}</b></span>
+        <span style="background:rgba(244,63,94,0.16);color:#fda4af;padding:3px 8px;border-radius:99px;">Não seguem: <b>${nbCount}</b></span>
+        <span style="background:rgba(245,158,11,0.16);color:#fcd34d;padding:3px 8px;border-radius:99px;">Unfollows: <b>${recentUnfollowers.length}</b></span>
+      `;
+    };
+
+    const render = () => {
+      updateStats();
+      const term = (document.getElementById('ic-search').value || '').trim().toLowerCase();
+      const base = getTabItems();
+      const items = term
+        ? base.filter((u) => u.username.toLowerCase().includes(term) || (u.full_name || '').toLowerCase().includes(term))
+        : base;
+
+      if (!items.length) {
+        const emptyMsg = activeTab === 'unfollowed' && !prevSnap
+          ? 'Primeira execução! O histórico foi salvo e na próxima vez mostraremos quem deixou de te seguir.'
+          : 'Nenhum perfil encontrado nesta aba.';
+        listEl.innerHTML = `<div style="font-size:12px;color:#94a3b8;padding:18px 8px;text-align:center;line-height:1.5;">${emptyMsg}</div>`;
+        return;
+      }
+
+      listEl.innerHTML = items.map((u) => {
+        const uname = u.username.toLowerCase();
+        const isWl = whitelist.has(uname);
+        const wlBtn = (activeTab === 'notback' || activeTab === 'ignored')
+          ? `<button class="ic-wl" data-u="${esc(uname)}" style="background:rgba(255,255,255,0.06);color:#cbd5e1;border:1px solid rgba(255,255,255,0.12);padding:5px 8px;border-radius:7px;font-size:10.5px;cursor:pointer;">${isWl ? 'Restaurar' : 'Ignorar'}</button>`
+          : '';
+        return `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);border-radius:9px;">
+            <div style="min-width:0;flex:1;">
+              <div style="font-size:12.5px;font-weight:700;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">@${esc(u.username)} ${u.is_verified ? '✓' : ''}</div>
+              <div style="font-size:11px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(u.full_name || 'Sem nome')}</div>
+            </div>
+            <div style="display:flex;gap:5px;flex-shrink:0;">
+              ${wlBtn}
+              <a href="https://www.instagram.com/${encodeURIComponent(u.username)}/" target="_blank" rel="noopener"
+                 style="background:rgba(56,189,248,0.14);color:#7dd3fc;border:1px solid rgba(56,189,248,0.3);padding:5px 9px;border-radius:7px;font-size:11px;font-weight:700;text-decoration:none;white-space:nowrap;">
+                Perfil ↗
+              </a>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      listEl.querySelectorAll('.ic-wl').forEach((btn) => {
+        btn.onclick = () => {
+          const u = btn.dataset.u;
+          if (whitelist.has(u)) whitelist.delete(u);
+          else whitelist.add(u);
+          saveJson(WL_KEY, Array.from(whitelist));
+          render();
+        };
+      });
+    };
+
+    document.getElementById('ic-controls').style.display = 'flex';
+    document.querySelectorAll('.ic-tab').forEach((btn) => {
+      btn.onclick = () => {
+        activeTab = btn.dataset.tab;
+        document.querySelectorAll('.ic-tab').forEach((b) => {
+          const on = b.dataset.tab === activeTab;
+          b.style.background = on ? 'rgba(56,189,248,0.18)' : 'transparent';
+          b.style.color = on ? '#38bdf8' : '#94a3b8';
+        });
+        render();
+      };
+    });
+
+    document.getElementById('ic-search').oninput = render;
+    document.getElementById('ic-csv').onclick = () => {
+      const list = getTabItems();
+      const rows = [['username', 'nome', 'url'], ...list.map((u) => [u.username, u.full_name, `https://www.instagram.com/${u.username}/`])];
+      const csv = '\ufeff' + rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
+      a.download = `instacheck_${activeTab}.csv`;
+      a.click();
+    };
+
+    render();
+  } catch (err) {
+    statusEl.textContent = 'Erro ao consultar.';
+    listEl.innerHTML = `<div style="font-size:12px;color:#fda4af;padding:12px 0;">${err.message}</div>`;
+  }
+})();
