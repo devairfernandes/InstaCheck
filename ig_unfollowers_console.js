@@ -56,7 +56,7 @@
       <div>
         <div style="font-weight:800;font-size:14px;color:#38bdf8;display:flex;align-items:center;gap:6px;">
           <span>InstaCheck</span>
-          <span style="font-size:10px;background:rgba(56,189,248,0.16);padding:2px 6px;border-radius:99px;">v1.1</span>
+          <span style="font-size:10px;background:rgba(56,189,248,0.16);padding:2px 6px;border-radius:99px;">v1.2</span>
         </div>
         <div id="ic-status" style="font-size:11.5px;color:#94a3b8;margin-top:2px;">Iniciando coleta segura...</div>
       </div>
@@ -290,10 +290,16 @@
               btn.textContent = 'Deixar de seguir';
               return;
             }
-            const rawText = await res.text();
+            const rawText = (await res.text()).replace(/^for\s*\(\s*;\s*;\s*\)\s*;/, '').trim();
             let data = {};
             try { data = JSON.parse(rawText); } catch {}
-            if (!res.ok || data.status !== 'ok') {
+            const isOk = res.ok && data.status !== 'fail' && (
+              data.status === 'ok' ||
+              (data.friendship_status && data.friendship_status.following === false) ||
+              rawText === '' ||
+              !data.message
+            );
+            if (!isOk) {
               throw new Error(data.message || data.error_title || `HTTP ${res.status}`);
             }
             unfollowedNow.add(uname);
