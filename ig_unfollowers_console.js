@@ -30,12 +30,52 @@
 
   const SNAP_KEY = `instacheck_snap_${userId}`;
   const WL_KEY = `instacheck_wl_${userId}`;
+  const SPEC_KEY = 'instacheck_unfollow_spec';
   const loadJson = (k, fallback) => {
     try { return JSON.parse(localStorage.getItem(k) || 'null') ?? fallback; } catch { return fallback; }
   };
   const saveJson = (k, val) => {
     try { localStorage.setItem(k, JSON.stringify(val)); } catch {}
   };
+
+  // Sniffer passivo: se o usuário clicar 1x no "Deixar de seguir" nativo do Instagram, aprende o doc_id exato na hora
+  if (!window.__instacheckSniffer) {
+    window.__instacheckSniffer = true;
+    const inspectBody = (urlStr, bodyStr) => {
+      try {
+        if (!bodyStr || typeof bodyStr !== 'string' || !bodyStr.includes('doc_id=')) return;
+        const p = new URLSearchParams(bodyStr);
+        const fn = p.get('fb_api_req_friendly_name') || '';
+        const did = p.get('doc_id') || '';
+        const varsRaw = p.get('variables') || '';
+        if (did && /unfollow|destroy.*friend/i.test(fn + ' ' + varsRaw)) {
+          let varsKeys = [];
+          try { varsKeys = Object.keys(JSON.parse(varsRaw)); } catch {}
+          const ep = String(urlStr || '').includes('/graphql/query') ? '/graphql/query' : '/api/graphql';
+          saveJson(SPEC_KEY, { docId: did, friendlyName: fn || 'usePolarisUnfollowMutation', endpoint: ep, varsKeys });
+        }
+      } catch {}
+    };
+    const origSend = XMLHttpRequest.prototype.send;
+    const origOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (m, u, ...rest) {
+      this.__icUrl = u;
+      return origOpen.call(this, m, u, ...rest);
+    };
+    XMLHttpRequest.prototype.send = function (body) {
+      inspectBody(this.__icUrl, typeof body === 'string' ? body : '');
+      return origSend.call(this, body);
+    };
+    const origFetch = window.fetch;
+    window.fetch = function (input, init) {
+      try {
+        const u = typeof input === 'string' ? input : (input?.url || '');
+        const b = typeof init?.body === 'string' ? init.body : '';
+        inspectBody(u, b);
+      } catch {}
+      return origFetch.apply(this, arguments);
+    };
+  }
 
   let whitelist = new Set(loadJson(WL_KEY, []));
   const prevSnap = loadJson(SNAP_KEY, null);
@@ -56,7 +96,7 @@
       <div>
         <div style="font-weight:800;font-size:14px;color:#38bdf8;display:flex;align-items:center;gap:6px;">
           <span>InstaCheck</span>
-          <span style="font-size:10px;background:rgba(56,189,248,0.16);padding:2px 6px;border-radius:99px;">v1.2.5</span>
+          <span style="font-size:10px;background:rgba(56,189,248,0.16);padding:2px 6px;border-radius:99px;">v1.2.6</span>
         </div>
         <div id="ic-status" style="font-size:11.5px;color:#94a3b8;margin-top:2px;">Iniciando coleta segura...</div>
       </div>
@@ -266,93 +306,129 @@
             const getPageTokens = () => {
               let dtsg = '';
               let lsd = '';
-              let docId = '';
+              let spec = null;
               try {
                 if (typeof window.require === 'function') {
-                  dtsg = window.require('DTSGInitialData')?.token || window.require('DTSG')?.getToken?.() || '';
-                  lsd = window.require('LSD')?.token || '';
-                  const mod = window.require('usePolarisUnfollowMutation.graphql') || window.require('PolarisUnfollowMutation.graphql');
-                  docId = mod?.params?.id || mod?.default?.params?.id || '';
+                  try { dtsg = window.require('DTSGInitialData')?.token || window.require('DTSG')?.getToken?.() || ''; } catch {}
+                  try { lsd = window.require('LSD')?.token || ''; } catch {}
+                  const relayOps = [
+                    ['usePolarisUnfollowMutation_instagramRelayOperation', 'usePolarisUnfollowMutation'],
+                    ['PolarisUnfollowMutation_instagramRelayOperation', 'PolarisUnfollowMutation'],
+                    ['usePolarisUnfollowUserMutation_instagramRelayOperation', 'usePolarisUnfollowUserMutation'],
+                    ['PolarisUnfollowUserMutation_instagramRelayOperation', 'PolarisUnfollowUserMutation'],
+                  ];
+                  for (const [modName, fnName] of relayOps) {
+                    try {
+                      const val = window.require(modName);
+                      const idStr = typeof val === 'string' ? val : (val?.default || '');
+                      if (/^\d{13,25}$/.test(String(idStr))) {
+                        spec = { docId: String(idStr), friendlyName: fnName };
+                        break;
+                      }
+                    } catch {}
+                  }
+                  if (!spec) {
+                    for (const gqlMod of ['usePolarisUnfollowMutation.graphql', 'PolarisUnfollowMutation.graphql']) {
+                      try {
+                        const m = window.require(gqlMod);
+                        const p = m?.params || m?.default?.params;
+                        if (p?.id) {
+                          spec = { docId: String(p.id), friendlyName: p.name || 'usePolarisUnfollowMutation' };
+                          break;
+                        }
+                      } catch {}
+                    }
+                  }
                 }
               } catch {}
+              const htmlStr = document.documentElement.innerHTML;
               if (!dtsg) {
-                const m = document.documentElement.innerHTML.match(/"DTSGInitialData"[^}]*"token":"([^"]+)"/);
+                const m = htmlStr.match(/"DTSGInitialData"[^}]*"token":"([^"]+)"/);
                 if (m) dtsg = m[1];
               }
               if (!lsd) {
-                const m = document.documentElement.innerHTML.match(/"LSD"[^}]*"token":"([^"]+)"/);
+                const m = htmlStr.match(/"LSD"[^}]*"token":"([^"]+)"/);
                 if (m) lsd = m[1];
               }
-              return { dtsg, lsd, docId };
+              return { dtsg, lsd, spec, htmlStr };
             };
 
-            const extractDocIdFromCode = (code) => {
-              if (!code || !code.includes('PolarisUnfollowMutation')) return '';
-              const patterns = [
-                /name:["'](?:use)?PolarisUnfollowMutation["'][^}]{0,300}?id:["'](\d{13,22})["']/,
-                /id:["'](\d{13,22})["'][^}]{0,300}?name:["'](?:use)?PolarisUnfollowMutation["']/,
-                /PolarisUnfollowMutation[^;]{0,400}?(\d{15,20})/
-              ];
-              for (const re of patterns) {
-                const m = code.match(re);
-                if (m && m[1]) return m[1];
-              }
-              return '';
+            const extractSpecFromCode = (code) => {
+              if (!code || !/Unfollow/i.test(code)) return null;
+              let m = code.match(/__d\(\s*["']([A-Za-z0-9_]*Unfollow[A-Za-z0-9_]*?)_instagramRelayOperation["'][\s\S]{0,260}?exports\s*=\s*["'](\d{13,25})["']/);
+              if (m) return { docId: m[2], friendlyName: m[1] };
+              m = code.match(/["']([A-Za-z0-9_]*Unfollow[A-Za-z0-9_]*?)_instagramRelayOperation["'][\s\S]{0,220}?["'](\d{14,25})["']/);
+              if (m) return { docId: m[2], friendlyName: m[1] };
+              m = code.match(/params\s*:\s*\{[^}]{0,260}?id\s*:\s*["'](\d{14,25})["'][^}]{0,260}?name\s*:\s*["']([A-Za-z0-9_]*Unfollow[A-Za-z0-9_]*)["']/);
+              if (m) return { docId: m[1], friendlyName: m[2] };
+              m = code.match(/params\s*:\s*\{[^}]{0,260}?name\s*:\s*["']([A-Za-z0-9_]*Unfollow[A-Za-z0-9_]*)["'][^}]{0,260}?id\s*:\s*["'](\d{14,25})["']/);
+              if (m) return { docId: m[2], friendlyName: m[1] };
+              return null;
             };
 
-            const findLiveDocId = async () => {
-              const cached = localStorage.getItem('instacheck_unfollow_docid') || '';
-              if (cached) return cached;
+            const { dtsg, lsd, spec: memSpec, htmlStr } = getPageTokens();
+
+            const findLiveSpec = async () => {
+              const saved = loadJson(SPEC_KEY, null);
+              if (saved?.docId) return saved;
+              if (memSpec?.docId) { saveJson(SPEC_KEY, memSpec); return memSpec; }
 
               for (const sc of document.scripts) {
-                const hit = extractDocIdFromCode(sc.textContent || '');
-                if (hit) { localStorage.setItem('instacheck_unfollow_docid', hit); return hit; }
+                const hit = extractSpecFromCode(sc.textContent || '');
+                if (hit) { saveJson(SPEC_KEY, hit); return hit; }
               }
 
-              const jsUrls = Array.from(new Set(
-                performance.getEntriesByType('resource')
-                  .map((r) => r.name)
-                  .filter((u) => u.includes('.js') && (u.includes('cdninstagram.com') || u.includes('fbcdn.net') || u.includes('instagram.com')))
-              )).slice(0, 60);
+              const urlSet = new Set();
+              performance.getEntriesByType('resource').forEach((r) => {
+                if (r.name && r.name.includes('.js')) urlSet.add(r.name);
+              });
+              document.querySelectorAll('script[src],link[as="script"][href]').forEach((el) => {
+                const u = el.src || el.href;
+                if (u && u.includes('.js')) urlSet.add(u);
+              });
+              const rsrcMatches = htmlStr.match(/https:\/\/static\.cdninstagram\.com\/rsrc\.php\/[^"'\\\s)]+\.js/g) || [];
+              rsrcMatches.forEach((u) => urlSet.add(u.replace(/\\u0025/g, '%')));
 
-              for (let i = 0; i < jsUrls.length; i += 8) {
-                const chunk = jsUrls.slice(i, i + 8);
+              const jsUrls = Array.from(urlSet).slice(0, 240);
+              for (let i = 0; i < jsUrls.length; i += 10) {
+                const chunk = jsUrls.slice(i, i + 10);
                 const texts = await Promise.all(chunk.map((u) => fetch(u).then((r) => r.ok ? r.text() : '').catch(() => '')));
                 for (const txt of texts) {
-                  const hit = extractDocIdFromCode(txt);
-                  if (hit) { localStorage.setItem('instacheck_unfollow_docid', hit); return hit; }
+                  const hit = extractSpecFromCode(txt);
+                  if (hit) { saveJson(SPEC_KEY, hit); return hit; }
                 }
               }
-              return '';
+              return null;
             };
 
-            const { dtsg, lsd, docId } = getPageTokens();
-            let liveDocId = docId;
-            if (!liveDocId) {
-              statusEl.textContent = 'Detectando doc_id atual do Instagram...';
-              liveDocId = await findLiveDocId();
+            statusEl.textContent = 'Localizando módulo GraphQL do Instagram...';
+            const activeSpec = await findLiveSpec();
+            if (!activeSpec?.docId) {
+              throw new Error('Abra qualquer perfil e deixe de seguir 1 conta pelo botão nativo do Instagram (com este painel aberto) para calibrar automaticamente.');
             }
+
+            const friendly = activeSpec.friendlyName || 'usePolarisUnfollowMutation';
             const postHeaders = {
               'x-ig-app-id': '936619743392459',
               'x-asbd-id': '129477',
               'x-csrftoken': getCookie('csrftoken') || csrf,
               'x-requested-with': 'XMLHttpRequest',
-              'x-fb-friendly-name': 'usePolarisUnfollowMutation',
+              'x-fb-friendly-name': friendly,
               'x-ig-www-claim': sessionStorage.getItem('www-claim-v2') || '0',
               'content-type': 'application/x-www-form-urlencoded',
             };
             if (lsd) postHeaders['x-fb-lsd'] = lsd;
 
-            const tryGraphqlUnfollow = async (targetDocId) => {
+            const tryGraphql = async (endpoint, varsObj) => {
               const params = new URLSearchParams();
-              params.append('variables', JSON.stringify({ user_id: String(pk) }));
-              params.append('doc_id', targetDocId);
+              params.append('variables', JSON.stringify(varsObj));
+              params.append('doc_id', activeSpec.docId);
               params.append('fb_api_caller_class', 'RelayModern');
-              params.append('fb_api_req_friendly_name', 'usePolarisUnfollowMutation');
+              params.append('fb_api_req_friendly_name', friendly);
               if (dtsg) params.append('fb_dtsg', dtsg);
               if (lsd) params.append('lsd', lsd);
 
-              const r = await fetch('/api/graphql', {
+              const r = await fetch(endpoint, {
                 method: 'POST',
                 headers: postHeaders,
                 body: params.toString(),
@@ -362,23 +438,33 @@
               const raw = (await r.text()).replace(/^for\s*\(\s*;\s*;\s*\)\s*;/, '').trim();
               let data = {};
               try { data = JSON.parse(raw); } catch {}
-              const fs = data?.data?.xdt_destroy_friendship?.friendship_status || data?.friendship_status;
+              const destroyNode = data?.data?.xdt_destroy_friendship || data?.data?.destroy_friendship;
+              const fs = destroyNode?.friendship_status || data?.friendship_status;
               const confirmed = Boolean(
                 r.ok &&
                 !data.errors &&
                 data.status !== 'fail' &&
-                (fs?.following === false || data?.data?.xdt_destroy_friendship)
+                (fs?.following === false || destroyNode)
               );
               return { rateLimited: false, confirmed, status: r.status, data, raw };
             };
 
-            const docCandidates = Array.from(new Set([liveDocId, docId, '27789106940691111', '8216913581731645'].filter(Boolean)));
+            const endpoints = Array.from(new Set([activeSpec.endpoint, '/graphql/query', '/api/graphql'].filter(Boolean)));
+            const varPayloads = activeSpec.varsKeys?.includes('target_user_id')
+              ? [{ target_user_id: String(pk), container_module: 'profile' }, { user_id: String(pk) }]
+              : [{ target_user_id: String(pk), container_module: 'profile' }, { user_id: String(pk), container_module: 'profile' }, { user_id: String(pk) }];
+
             let attempt = { rateLimited: false, confirmed: false, status: 0, data: {}, raw: '' };
-            for (const candidateDoc of docCandidates) {
-              attempt = await tryGraphqlUnfollow(candidateDoc);
-              if (attempt.rateLimited || attempt.confirmed) break;
-              if (candidateDoc === localStorage.getItem('instacheck_unfollow_docid')) {
-                localStorage.removeItem('instacheck_unfollow_docid');
+            outer:
+            for (const ep of endpoints) {
+              for (const vp of varPayloads) {
+                attempt = await tryGraphql(ep, vp);
+                if (attempt.rateLimited || attempt.confirmed) break outer;
+                const errTxt = JSON.stringify(attempt.data?.errors || '');
+                if (errTxt.includes('not found')) {
+                  localStorage.removeItem(SPEC_KEY);
+                  break outer;
+                }
               }
             }
 
@@ -389,7 +475,7 @@
               return;
             }
             if (!attempt.confirmed) {
-              const errMsg = attempt.data?.errors?.[0]?.message || attempt.data?.message || attempt.raw.slice(0, 80) || `HTTP ${attempt.status}`;
+              const errMsg = attempt.data?.errors?.[0]?.message || attempt.data?.message || attempt.raw.slice(0, 90) || `HTTP ${attempt.status}`;
               throw new Error(errMsg);
             }
             unfollowedNow.add(uname);
