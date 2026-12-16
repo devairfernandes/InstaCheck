@@ -56,7 +56,7 @@
       <div>
         <div style="font-weight:800;font-size:14px;color:#38bdf8;display:flex;align-items:center;gap:6px;">
           <span>InstaCheck</span>
-          <span style="font-size:10px;background:rgba(56,189,248,0.16);padding:2px 6px;border-radius:99px;">v1.2</span>
+          <span style="font-size:10px;background:rgba(56,189,248,0.16);padding:2px 6px;border-radius:99px;">v1.2.3</span>
         </div>
         <div id="ic-status" style="font-size:11.5px;color:#94a3b8;margin-top:2px;">Iniciando coleta segura...</div>
       </div>
@@ -265,42 +265,40 @@
           try {
             const postHeaders = {
               'x-ig-app-id': '936619743392459',
+              'x-asbd-id': '129477',
               'x-csrftoken': getCookie('csrftoken') || csrf,
               'x-requested-with': 'XMLHttpRequest',
               'x-ig-www-claim': sessionStorage.getItem('www-claim-v2') || '0',
               'content-type': 'application/x-www-form-urlencoded',
             };
-            let res = await fetch(`/api/v1/web/friendships/${encodeURIComponent(pk)}/unfollow/`, {
-              method: 'POST',
-              headers: postHeaders,
-              body: '',
-              credentials: 'include',
-            });
-            if (res.status === 404) {
-              res = await fetch(`/api/v1/friendships/destroy/${encodeURIComponent(pk)}/`, {
-                method: 'POST',
-                headers: postHeaders,
-                body: `user_id=${encodeURIComponent(pk)}`,
-                credentials: 'include',
-              });
+            const tryUnfollow = async (url, body) => {
+              const r = await fetch(url, { method: 'POST', headers: postHeaders, body, credentials: 'include' });
+              if (r.status === 429) return { rateLimited: true, status: 429, data: {}, raw: '' };
+              const raw = (await r.text()).replace(/^for\s*\(\s*;\s*;\s*\)\s*;/, '').trim();
+              let data = {};
+              try { data = JSON.parse(raw); } catch {}
+              const confirmed = r.ok && data && data.status !== 'fail' && (
+                data.status === 'ok' || (data.friendship_status && data.friendship_status.following === false)
+              );
+              return { rateLimited: false, confirmed, status: r.status, data, raw };
+            };
+
+            let attempt = await tryUnfollow(
+              `/api/v1/friendships/destroy/${encodeURIComponent(pk)}/`,
+              `container_module=profile&user_id=${encodeURIComponent(pk)}`
+            );
+            if (!attempt.rateLimited && !attempt.confirmed) {
+              attempt = await tryUnfollow(`/api/v1/web/friendships/${encodeURIComponent(pk)}/unfollow/`, '');
             }
-            if (res.status === 429) {
+            if (attempt.rateLimited) {
               statusEl.textContent = 'Instagram pediu calma (429). Aguarde alguns minutos antes de continuar.';
               btn.disabled = false;
               btn.textContent = 'Deixar de seguir';
               return;
             }
-            const rawText = (await res.text()).replace(/^for\s*\(\s*;\s*;\s*\)\s*;/, '').trim();
-            let data = {};
-            try { data = JSON.parse(rawText); } catch {}
-            const isOk = res.ok && data.status !== 'fail' && (
-              data.status === 'ok' ||
-              (data.friendship_status && data.friendship_status.following === false) ||
-              rawText === '' ||
-              !data.message
-            );
-            if (!isOk) {
-              throw new Error(data.message || data.error_title || `HTTP ${res.status}`);
+            if (!attempt.confirmed) {
+              const detail = attempt.data.message || attempt.data.error_title || attempt.raw.slice(0, 70) || `HTTP ${attempt.status}`;
+              throw new Error(detail);
             }
             unfollowedNow.add(uname);
             unfollowedInSession += 1;
