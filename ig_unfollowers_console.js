@@ -263,26 +263,38 @@
           btn.disabled = true;
           btn.textContent = '...';
           try {
-            const res = await fetch(`/api/v1/friendships/destroy/${encodeURIComponent(pk)}/`, {
+            const postHeaders = {
+              'x-ig-app-id': '936619743392459',
+              'x-csrftoken': getCookie('csrftoken') || csrf,
+              'x-requested-with': 'XMLHttpRequest',
+              'x-ig-www-claim': sessionStorage.getItem('www-claim-v2') || '0',
+              'content-type': 'application/x-www-form-urlencoded',
+            };
+            let res = await fetch(`/api/v1/web/friendships/${encodeURIComponent(pk)}/unfollow/`, {
               method: 'POST',
-              headers: {
-                'x-ig-app-id': '936619743392459',
-                'x-csrftoken': csrf,
-                'x-requested-with': 'XMLHttpRequest',
-                'content-type': 'application/x-www-form-urlencoded',
-              },
-              body: `user_id=${encodeURIComponent(pk)}`,
+              headers: postHeaders,
+              body: '',
               credentials: 'include',
             });
+            if (res.status === 404) {
+              res = await fetch(`/api/v1/friendships/destroy/${encodeURIComponent(pk)}/`, {
+                method: 'POST',
+                headers: postHeaders,
+                body: `user_id=${encodeURIComponent(pk)}`,
+                credentials: 'include',
+              });
+            }
             if (res.status === 429) {
               statusEl.textContent = 'Instagram pediu calma (429). Aguarde alguns minutos antes de continuar.';
               btn.disabled = false;
               btn.textContent = 'Deixar de seguir';
               return;
             }
-            const data = await res.json().catch(() => ({}));
+            const rawText = await res.text();
+            let data = {};
+            try { data = JSON.parse(rawText); } catch {}
             if (!res.ok || data.status !== 'ok') {
-              throw new Error(data.message || `HTTP ${res.status}`);
+              throw new Error(data.message || data.error_title || `HTTP ${res.status}`);
             }
             unfollowedNow.add(uname);
             unfollowedInSession += 1;
