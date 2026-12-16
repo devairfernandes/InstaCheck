@@ -56,7 +56,7 @@
       <div>
         <div style="font-weight:800;font-size:14px;color:#38bdf8;display:flex;align-items:center;gap:6px;">
           <span>InstaCheck</span>
-          <span style="font-size:10px;background:rgba(56,189,248,0.16);padding:2px 6px;border-radius:99px;">v1.2.3</span>
+          <span style="font-size:10px;background:rgba(56,189,248,0.16);padding:2px 6px;border-radius:99px;">v1.2.4</span>
         </div>
         <div id="ic-status" style="font-size:11.5px;color:#94a3b8;margin-top:2px;">Iniciando coleta segura...</div>
       </div>
@@ -263,33 +263,77 @@
           btn.disabled = true;
           btn.textContent = '...';
           try {
+            const getPageTokens = () => {
+              let dtsg = '';
+              let lsd = '';
+              let docId = '';
+              try {
+                if (typeof window.require === 'function') {
+                  dtsg = window.require('DTSGInitialData')?.token || window.require('DTSG')?.getToken?.() || '';
+                  lsd = window.require('LSD')?.token || '';
+                  const mod = window.require('usePolarisUnfollowMutation.graphql') || window.require('PolarisUnfollowMutation.graphql');
+                  docId = mod?.params?.id || mod?.default?.params?.id || '';
+                }
+              } catch {}
+              if (!dtsg) {
+                const m = document.documentElement.innerHTML.match(/"DTSGInitialData"[^}]*"token":"([^"]+)"/);
+                if (m) dtsg = m[1];
+              }
+              if (!lsd) {
+                const m = document.documentElement.innerHTML.match(/"LSD"[^}]*"token":"([^"]+)"/);
+                if (m) lsd = m[1];
+              }
+              return { dtsg, lsd, docId };
+            };
+
+            const { dtsg, lsd, docId } = getPageTokens();
             const postHeaders = {
               'x-ig-app-id': '936619743392459',
               'x-asbd-id': '129477',
               'x-csrftoken': getCookie('csrftoken') || csrf,
               'x-requested-with': 'XMLHttpRequest',
+              'x-fb-friendly-name': 'usePolarisUnfollowMutation',
               'x-ig-www-claim': sessionStorage.getItem('www-claim-v2') || '0',
               'content-type': 'application/x-www-form-urlencoded',
             };
-            const tryUnfollow = async (url, body) => {
-              const r = await fetch(url, { method: 'POST', headers: postHeaders, body, credentials: 'include' });
-              if (r.status === 429) return { rateLimited: true, status: 429, data: {}, raw: '' };
+            if (lsd) postHeaders['x-fb-lsd'] = lsd;
+
+            const tryGraphqlUnfollow = async (targetDocId) => {
+              const params = new URLSearchParams();
+              params.append('variables', JSON.stringify({ user_id: String(pk) }));
+              params.append('doc_id', targetDocId);
+              params.append('fb_api_caller_class', 'RelayModern');
+              params.append('fb_api_req_friendly_name', 'usePolarisUnfollowMutation');
+              if (dtsg) params.append('fb_dtsg', dtsg);
+              if (lsd) params.append('lsd', lsd);
+
+              const r = await fetch('/api/graphql', {
+                method: 'POST',
+                headers: postHeaders,
+                body: params.toString(),
+                credentials: 'include',
+              });
+              if (r.status === 429) return { rateLimited: true, confirmed: false, status: 429, data: {}, raw: '' };
               const raw = (await r.text()).replace(/^for\s*\(\s*;\s*;\s*\)\s*;/, '').trim();
               let data = {};
               try { data = JSON.parse(raw); } catch {}
-              const confirmed = r.ok && data && data.status !== 'fail' && (
-                data.status === 'ok' || (data.friendship_status && data.friendship_status.following === false)
+              const fs = data?.data?.xdt_destroy_friendship?.friendship_status || data?.friendship_status;
+              const confirmed = Boolean(
+                r.ok &&
+                !data.errors &&
+                data.status !== 'fail' &&
+                (fs?.following === false || data?.data?.xdt_destroy_friendship)
               );
               return { rateLimited: false, confirmed, status: r.status, data, raw };
             };
 
-            let attempt = await tryUnfollow(
-              `/api/v1/friendships/destroy/${encodeURIComponent(pk)}/`,
-              `container_module=profile&user_id=${encodeURIComponent(pk)}`
-            );
-            if (!attempt.rateLimited && !attempt.confirmed) {
-              attempt = await tryUnfollow(`/api/v1/web/friendships/${encodeURIComponent(pk)}/unfollow/`, '');
+            const docCandidates = Array.from(new Set([docId, '27789106940691111', '8216913581731645'].filter(Boolean)));
+            let attempt = { rateLimited: false, confirmed: false, status: 0, data: {}, raw: '' };
+            for (const candidateDoc of docCandidates) {
+              attempt = await tryGraphqlUnfollow(candidateDoc);
+              if (attempt.rateLimited || attempt.confirmed) break;
             }
+
             if (attempt.rateLimited) {
               statusEl.textContent = 'Instagram pediu calma (429). Aguarde alguns minutos antes de continuar.';
               btn.disabled = false;
@@ -297,8 +341,8 @@
               return;
             }
             if (!attempt.confirmed) {
-              const detail = attempt.data.message || attempt.data.error_title || attempt.raw.slice(0, 70) || `HTTP ${attempt.status}`;
-              throw new Error(detail);
+              const errMsg = attempt.data?.errors?.[0]?.message || attempt.data?.message || attempt.raw.slice(0, 80) || `HTTP ${attempt.status}`;
+              throw new Error(errMsg);
             }
             unfollowedNow.add(uname);
             unfollowedInSession += 1;
