@@ -165,6 +165,9 @@
     });
 
     let activeTab = 'notback';
+    let unfollowBusy = false;
+    let unfollowedInSession = 0;
+    const unfollowedNow = new Set();
     const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
     const getTabItems = () => {
@@ -175,11 +178,13 @@
     };
 
     const updateStats = () => {
-      const nbCount = notFollowingBackAll.filter((u) => !whitelist.has(u.username.toLowerCase())).length;
-      const prevTxt = prevSnap
-        ? ` • Última checagem: ${new Date(prevSnap.ts).toLocaleDateString('pt-BR')}`
-        : ' • 1ª checagem salva';
-      statusEl.textContent = `Concluído! ${nbCount} não seguem de volta${prevTxt}`;
+      const nbCount = notFollowingBackAll.filter((u) => !whitelist.has(u.username.toLowerCase()) && !unfollowedNow.has(u.username.toLowerCase())).length;
+      if (unfollowedInSession === 0) {
+        const prevTxt = prevSnap
+          ? ` • Última checagem: ${new Date(prevSnap.ts).toLocaleDateString('pt-BR')}`
+          : ' • 1ª checagem salva';
+        statusEl.textContent = `Concluído! ${nbCount} não seguem de volta${prevTxt}`;
+      }
       document.getElementById('ic-stats').innerHTML = `
         <span style="background:rgba(16,185,129,0.14);color:#6ee7b7;padding:3px 8px;border-radius:99px;">Seguidores: <b>${followers.length}</b></span>
         <span style="background:rgba(56,189,248,0.14);color:#7dd3fc;padding:3px 8px;border-radius:99px;">Seguindo: <b>${following.length}</b></span>
@@ -207,8 +212,15 @@
       listEl.innerHTML = items.map((u) => {
         const uname = u.username.toLowerCase();
         const isWl = whitelist.has(uname);
-        const wlBtn = (activeTab === 'notback' || activeTab === 'ignored')
+        const alreadyUnf = unfollowedNow.has(uname);
+        const wlBtn = (activeTab === 'notback' || activeTab === 'ignored') && !alreadyUnf
           ? `<button class="ic-wl" data-u="${esc(uname)}" style="background:rgba(255,255,255,0.06);color:#cbd5e1;border:1px solid rgba(255,255,255,0.12);padding:5px 8px;border-radius:7px;font-size:10.5px;cursor:pointer;">${isWl ? 'Restaurar' : 'Ignorar'}</button>`
+          : '';
+        const canUnfollow = u.pk && (activeTab === 'notback' || (activeTab === 'unfollowed' && u.still_following));
+        const unfBtn = canUnfollow
+          ? (alreadyUnf
+            ? `<span style="background:rgba(16,185,129,0.14);color:#6ee7b7;border:1px solid rgba(16,185,129,0.28);padding:5px 9px;border-radius:7px;font-size:10.5px;font-weight:700;">Deixou ✓</span>`
+            : `<button class="ic-unf" data-pk="${esc(u.pk)}" data-u="${esc(uname)}" style="background:rgba(244,63,94,0.16);color:#fda4af;border:1px solid rgba(244,63,94,0.35);padding:5px 9px;border-radius:7px;font-size:10.5px;font-weight:700;cursor:pointer;white-space:nowrap;">Deixar de seguir</button>`)
           : '';
         return `
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);border-radius:9px;">
@@ -216,10 +228,11 @@
               <div style="font-size:12.5px;font-weight:700;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">@${esc(u.username)} ${u.is_verified ? '✓' : ''}</div>
               <div style="font-size:11px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(u.full_name || 'Sem nome')}</div>
             </div>
-            <div style="display:flex;gap:5px;flex-shrink:0;">
+            <div style="display:flex;gap:5px;flex-shrink:0;align-items:center;">
               ${wlBtn}
+              ${unfBtn}
               <a href="https://www.instagram.com/${encodeURIComponent(u.username)}/" target="_blank" rel="noopener"
-                 style="background:rgba(56,189,248,0.14);color:#7dd3fc;border:1px solid rgba(56,189,248,0.3);padding:5px 9px;border-radius:7px;font-size:11px;font-weight:700;text-decoration:none;white-space:nowrap;">
+                 style="background:rgba(56,189,248,0.14);color:#7dd3fc;border:1px solid rgba(56,189,248,0.3);padding:5px 8px;border-radius:7px;font-size:10.5px;font-weight:700;text-decoration:none;white-space:nowrap;">
                 Perfil ↗
               </a>
             </div>
@@ -234,6 +247,58 @@
           else whitelist.add(u);
           saveJson(WL_KEY, Array.from(whitelist));
           render();
+        };
+      });
+
+      listEl.querySelectorAll('.ic-unf').forEach((btn) => {
+        btn.onclick = async () => {
+          if (unfollowBusy) {
+            statusEl.textContent = 'Aguarde 2s entre cada unfollow para proteger sua conta...';
+            return;
+          }
+          const pk = btn.dataset.pk;
+          const uname = btn.dataset.u;
+          if (!pk) return;
+          unfollowBusy = true;
+          btn.disabled = true;
+          btn.textContent = '...';
+          try {
+            const res = await fetch(`/api/v1/friendships/destroy/${encodeURIComponent(pk)}/`, {
+              method: 'POST',
+              headers: {
+                'x-ig-app-id': '936619743392459',
+                'x-csrftoken': csrf,
+                'x-requested-with': 'XMLHttpRequest',
+                'content-type': 'application/x-www-form-urlencoded',
+              },
+              body: `user_id=${encodeURIComponent(pk)}`,
+              credentials: 'include',
+            });
+            if (res.status === 429) {
+              statusEl.textContent = 'Instagram pediu calma (429). Aguarde alguns minutos antes de continuar.';
+              btn.disabled = false;
+              btn.textContent = 'Deixar de seguir';
+              return;
+            }
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || data.status !== 'ok') {
+              throw new Error(data.message || `HTTP ${res.status}`);
+            }
+            unfollowedNow.add(uname);
+            unfollowedInSession += 1;
+            if (unfollowedInSession >= 25) {
+              statusEl.textContent = `@${uname} removido! (${unfollowedInSession} na sessão — recomendo pausar um pouco).`;
+            } else {
+              statusEl.textContent = `Você deixou de seguir @${uname} (${unfollowedInSession} nesta sessão).`;
+            }
+            render();
+          } catch (e) {
+            statusEl.textContent = `Erro ao deixar de seguir @${uname}: ${e.message}`;
+            btn.disabled = false;
+            btn.textContent = 'Deixar de seguir';
+          } finally {
+            setTimeout(() => { unfollowBusy = false; }, 2200);
+          }
         };
       });
     };
