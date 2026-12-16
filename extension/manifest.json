@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "InstaCheck — Não Te Seguem de Volta",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "description": "Analisa com segurança na sua sessão aberta do Instagram quem você segue e não te segue de volta.",
   "permissions": ["activeTab", "scripting"],
   "host_permissions": ["https://www.instagram.com/*"],

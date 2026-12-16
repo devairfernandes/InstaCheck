@@ -56,7 +56,7 @@
       <div>
         <div style="font-weight:800;font-size:14px;color:#38bdf8;display:flex;align-items:center;gap:6px;">
           <span>InstaCheck</span>
-          <span style="font-size:10px;background:rgba(56,189,248,0.16);padding:2px 6px;border-radius:99px;">v1.2.4</span>
+          <span style="font-size:10px;background:rgba(56,189,248,0.16);padding:2px 6px;border-radius:99px;">v1.2.5</span>
         </div>
         <div id="ic-status" style="font-size:11.5px;color:#94a3b8;margin-top:2px;">Iniciando coleta segura...</div>
       </div>
@@ -286,7 +286,52 @@
               return { dtsg, lsd, docId };
             };
 
+            const extractDocIdFromCode = (code) => {
+              if (!code || !code.includes('PolarisUnfollowMutation')) return '';
+              const patterns = [
+                /name:["'](?:use)?PolarisUnfollowMutation["'][^}]{0,300}?id:["'](\d{13,22})["']/,
+                /id:["'](\d{13,22})["'][^}]{0,300}?name:["'](?:use)?PolarisUnfollowMutation["']/,
+                /PolarisUnfollowMutation[^;]{0,400}?(\d{15,20})/
+              ];
+              for (const re of patterns) {
+                const m = code.match(re);
+                if (m && m[1]) return m[1];
+              }
+              return '';
+            };
+
+            const findLiveDocId = async () => {
+              const cached = localStorage.getItem('instacheck_unfollow_docid') || '';
+              if (cached) return cached;
+
+              for (const sc of document.scripts) {
+                const hit = extractDocIdFromCode(sc.textContent || '');
+                if (hit) { localStorage.setItem('instacheck_unfollow_docid', hit); return hit; }
+              }
+
+              const jsUrls = Array.from(new Set(
+                performance.getEntriesByType('resource')
+                  .map((r) => r.name)
+                  .filter((u) => u.includes('.js') && (u.includes('cdninstagram.com') || u.includes('fbcdn.net') || u.includes('instagram.com')))
+              )).slice(0, 60);
+
+              for (let i = 0; i < jsUrls.length; i += 8) {
+                const chunk = jsUrls.slice(i, i + 8);
+                const texts = await Promise.all(chunk.map((u) => fetch(u).then((r) => r.ok ? r.text() : '').catch(() => '')));
+                for (const txt of texts) {
+                  const hit = extractDocIdFromCode(txt);
+                  if (hit) { localStorage.setItem('instacheck_unfollow_docid', hit); return hit; }
+                }
+              }
+              return '';
+            };
+
             const { dtsg, lsd, docId } = getPageTokens();
+            let liveDocId = docId;
+            if (!liveDocId) {
+              statusEl.textContent = 'Detectando doc_id atual do Instagram...';
+              liveDocId = await findLiveDocId();
+            }
             const postHeaders = {
               'x-ig-app-id': '936619743392459',
               'x-asbd-id': '129477',
@@ -327,11 +372,14 @@
               return { rateLimited: false, confirmed, status: r.status, data, raw };
             };
 
-            const docCandidates = Array.from(new Set([docId, '27789106940691111', '8216913581731645'].filter(Boolean)));
+            const docCandidates = Array.from(new Set([liveDocId, docId, '27789106940691111', '8216913581731645'].filter(Boolean)));
             let attempt = { rateLimited: false, confirmed: false, status: 0, data: {}, raw: '' };
             for (const candidateDoc of docCandidates) {
               attempt = await tryGraphqlUnfollow(candidateDoc);
               if (attempt.rateLimited || attempt.confirmed) break;
+              if (candidateDoc === localStorage.getItem('instacheck_unfollow_docid')) {
+                localStorage.removeItem('instacheck_unfollow_docid');
+              }
             }
 
             if (attempt.rateLimited) {
